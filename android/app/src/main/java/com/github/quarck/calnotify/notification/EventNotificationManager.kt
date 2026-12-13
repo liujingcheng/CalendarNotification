@@ -26,6 +26,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
@@ -56,7 +57,7 @@ import com.github.quarck.calnotify.utils.CNPlusSystemClock
 open class EventNotificationManager : EventNotificationManagerInterface {
     override val clock: CNPlusClockInterface = CNPlusSystemClock()
 
-    private var lastSoundTimestamp = 0L
+    private val soundGate = NotificationSoundGate()
     private var lastVibrationTimestamp = 0L
 
     override fun onEventAdded(ctx: Context, formatter: EventFormatterInterface, event: EventAlertRecord) {
@@ -81,26 +82,25 @@ open class EventNotificationManager : EventNotificationManagerInterface {
     }
 
     override fun onEventDismissing(context: Context, eventId: Long, notificationId: Int) {
-        XiaomiAlarmSoundFallback.stop()
+        XiaomiAlarmSoundFallback.remove(notificationId)
         removeNotification(context, notificationId)
     }
 
     override fun onEventsDismissing(context: Context, events: Collection<EventAlertRecord>) {
-        XiaomiAlarmSoundFallback.stop()
+        events.forEach { XiaomiAlarmSoundFallback.remove(it.notificationId) }
         removeNotifications(context, events)
     }
 
     override fun onEventDismissed(context: Context, formatter: EventFormatterInterface, eventId: Long, notificationId: Int) {
-        XiaomiAlarmSoundFallback.stop()
+        XiaomiAlarmSoundFallback.remove(notificationId)
         removeNotification(context, notificationId)
         postEventNotifications(context, formatter, false, null)
     }
 
     override fun onEventsDismissed(context: Context, formatter: EventFormatterInterface, events: Collection<EventAlertRecord>, postNotifications: Boolean, hasActiveEvents: Boolean) {
 
-        XiaomiAlarmSoundFallback.stop()
-
         for (event in events) {
+            XiaomiAlarmSoundFallback.remove(event.notificationId)
             removeNotification(context, event.notificationId)
         }
 
@@ -114,12 +114,13 @@ open class EventNotificationManager : EventNotificationManagerInterface {
     }
 
     override fun onEventSnoozed(context: Context, formatter: EventFormatterInterface, eventId: Long, notificationId: Int) {
-        XiaomiAlarmSoundFallback.stop()
+        XiaomiAlarmSoundFallback.remove(notificationId)
         removeNotification(context, notificationId)
         postEventNotifications(context, formatter, false, null)
     }
 
     override fun onEventMuteToggled(context: Context, formatter: EventFormatterInterface, event: EventAlertRecord) {
+        if (event.isMuted) XiaomiAlarmSoundFallback.remove(event.notificationId)
 
         if (event.displayStatus != EventDisplayStatus.DisplayedNormal)
             return
@@ -523,19 +524,9 @@ open class EventNotificationManager : EventNotificationManagerInterface {
                         .setShowWhen(false)
                         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
 
+        val useAlarm = notificationsSettings.useAlarmStreamForEverything || hasAlarms
         if (shouldPlayAndVibrate) {
-            if (notificationsSettings.ringtoneUri != null
-                    && (currentTime - lastSoundTimestamp > Consts.MIN_INTERVAL_BETWEEN_SOUNDS)) {
-
-                lastSoundTimestamp = currentTime
-
-                if (notificationsSettings.useAlarmStreamForEverything || hasAlarms) {
-                    builder.setSound(notificationsSettings.ringtoneUri, AudioManager.STREAM_ALARM)
-                    XiaomiAlarmSoundFallback.play(context, Consts.NOTIFICATION_ID_COLLAPSED)
-                }
-                else
-                    builder.setSound(notificationsSettings.ringtoneUri)
-            }
+            configureSound(builder, notificationsSettings, useAlarm)
 
             if (notificationsSettings.vibration.on
                     && (currentTime - lastVibrationTimestamp > Consts.MIN_INTERVAL_BETWEEN_VIBRATIONS)) {
@@ -559,6 +550,9 @@ open class EventNotificationManager : EventNotificationManagerInterface {
         val notification = builder.build()
 
         context.notificationManager.notify(Consts.NOTIFICATION_ID_COLLAPSED, notification) // would update if already exists
+        if (shouldPlayAndVibrate && useAlarm && notificationsSettings.ringtoneUri != null) {
+            XiaomiAlarmSoundFallback.play(context, Consts.NOTIFICATION_ID_COLLAPSED)
+        }
 
         val reminderState = ReminderState(context)
 
@@ -658,7 +652,8 @@ open class EventNotificationManager : EventNotificationManagerInterface {
 
         var currentTime = clock.currentTimeMillis()
 
-        for (event in events) {
+        // Android can silence subsequent notifications in a burst. Post alarms first.
+        for (event in events.sortedByDescending { it.isUnmutedAlarm }) {
             currentTime++ // so last change times are not all the same
 
             // Check if we should post this notification
@@ -1205,7 +1200,8 @@ open class EventNotificationManager : EventNotificationManagerInterface {
         val stopAlarmPendingIntent =
                 pendingServiceIntent(
                         ctx,
-                        Intent(ctx, NotificationActionStopAlarmService::class.java),
+                        Intent(ctx, NotificationActionStopAlarmService::class.java)
+                            .putExtra(Consts.INTENT_NOTIFICATION_ID_KEY, event.notificationId),
                         event.notificationId * EVENT_CODES_TOTAL + EVENT_CODE_STOP_ALARM_OFFSET
                 )
 
@@ -1366,18 +1362,7 @@ open class EventNotificationManager : EventNotificationManagerInterface {
 
         builder.extend(extender)
 
-        if (notificationSettings.ringtoneUri != null
-                && (currentTime - lastSoundTimestamp > Consts.MIN_INTERVAL_BETWEEN_SOUNDS)) {
-
-            lastSoundTimestamp = currentTime
-
-            if (notificationSettings.useAlarmStreamForEverything || event.isAlarm || forceAlarmStream) {
-                builder.setSound(notificationSettings.ringtoneUri, AudioManager.STREAM_ALARM)
-                XiaomiAlarmSoundFallback.play(ctx, event.notificationId)
-            }
-            else
-                builder.setSound(notificationSettings.ringtoneUri)
-        }
+        configureSound(builder, notificationSettings, isAlarmNotification)
 
         if (notificationSettings.vibration.on
                 && (currentTime - lastVibrationTimestamp > Consts.MIN_INTERVAL_BETWEEN_VIBRATIONS) ) {
@@ -1410,6 +1395,9 @@ open class EventNotificationManager : EventNotificationManagerInterface {
                     event.notificationId,
                     notification
             )
+            if (isAlarmNotification && notificationSettings.ringtoneUri != null && !event.isMuted) {
+                XiaomiAlarmSoundFallback.play(ctx, event.notificationId)
+            }
         }
         catch (ex: Exception) {
             DevLog.error(LOG_TAG, "Exception on notificationId=${event.notificationId}: ${ex.detailed}")
@@ -1423,6 +1411,14 @@ open class EventNotificationManager : EventNotificationManagerInterface {
         }
     }
 
+
+    private fun configureSound(builder: NotificationCompat.Builder, settings: NotificationSettings, isAlarm: Boolean) {
+        val sound = settings.ringtoneUri ?: return
+        if (soundGate.shouldPlay(SystemClock.elapsedRealtime(), isAlarm)) {
+            if (isAlarm) builder.setSound(sound, AudioManager.STREAM_ALARM)
+            else builder.setSound(sound)
+        }
+    }
 
     private fun snoozeIntent(ctx: Context, eventId: Long, instanceStartTime: Long, notificationId: Int): Intent {
 

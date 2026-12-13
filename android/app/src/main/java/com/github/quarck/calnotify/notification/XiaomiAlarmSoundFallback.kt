@@ -18,7 +18,9 @@ import android.media.RingtoneManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import com.github.quarck.calnotify.Consts
 
 /**
  * HyperOS may acknowledge an alarm notification but add FLAG_SILENT before
@@ -29,18 +31,17 @@ object XiaomiAlarmSoundFallback {
 
     private val handler by lazy { Handler(Looper.getMainLooper()) }
     private var currentRingtone: Ringtone? = null
-    private var monitoredNotificationId: Int? = null
+    private val alarms = RingingAlarms()
     private var monitoredContext: Context? = null
 
     private val stopRunnable = Runnable { stopOnMainThread() }
     private val notificationMonitorRunnable = object : Runnable {
         override fun run() {
             val context = monitoredContext
-            val notificationId = monitoredNotificationId
-            if (context == null || notificationId == null || currentRingtone == null) return
+            if (context == null || currentRingtone == null) return
 
-            if (!isNotificationActive(context, notificationId)) {
-                Log.i(LOG_TAG, "Stopping Xiaomi alarm sound because notification $notificationId was removed")
+            if (!hasActiveAlarm(context)) {
+                Log.i(LOG_TAG, "Stopping Xiaomi alarm sound after all sounding notifications were removed")
                 stopOnMainThread()
                 return
             }
@@ -53,8 +54,13 @@ object XiaomiAlarmSoundFallback {
         if (!isXiaomiDevice(Build.MANUFACTURER)) return
 
         val appContext = context.applicationContext
+        val now = SystemClock.elapsedRealtime()
         handler.post {
             try {
+                if (currentRingtone?.isPlaying == true && alarms.join(notificationId, now)) {
+                    Log.i(LOG_TAG, "Notification $notificationId joined the current alarm")
+                    return@post
+                }
                 stopOnMainThread()
 
                 val soundUri = RingtoneManager.getActualDefaultRingtoneUri(
@@ -74,22 +80,28 @@ object XiaomiAlarmSoundFallback {
 
                 currentRingtone = ringtone
                 monitoredContext = appContext
-                monitoredNotificationId = notificationId
+                alarms.start(notificationId, now)
                 ringtone.play()
                 handler.postDelayed(stopRunnable, MAX_PLAY_DURATION_MS)
-                // play() runs just before NotificationManager.notify(), so wait for
-                // the notification to be posted before starting lifecycle checks.
                 handler.postDelayed(notificationMonitorRunnable, NOTIFICATION_MONITOR_INITIAL_DELAY_MS)
-                Log.i(LOG_TAG, "Started Xiaomi alarm sound fallback")
+                Log.i(LOG_TAG, "Started Xiaomi alarm sound fallback for notification $notificationId")
             } catch (exception: Exception) {
-                currentRingtone = null
+                stopOnMainThread()
                 Log.e(LOG_TAG, "Unable to play Xiaomi alarm sound fallback", exception)
             }
         }
     }
 
-    fun stop() {
-        handler.post { stopOnMainThread() }
+    fun stop(notificationId: Int? = null) {
+        handler.post {
+            if (notificationId == null || notificationId in alarms.ids) stopOnMainThread()
+        }
+    }
+
+    fun remove(notificationId: Int) {
+        handler.post {
+            if (alarms.removeLast(notificationId)) stopOnMainThread()
+        }
     }
 
     internal fun isXiaomiDevice(manufacturer: String?): Boolean =
@@ -105,19 +117,18 @@ object XiaomiAlarmSoundFallback {
         } finally {
             currentRingtone = null
             monitoredContext = null
-            monitoredNotificationId = null
+            alarms.clear()
         }
     }
 
-    private fun isNotificationActive(context: Context, notificationId: Int): Boolean {
+    private fun hasActiveAlarm(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
 
         return try {
             val notificationManager =
                 context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.activeNotifications.any {
-                it.id == notificationId && it.tag == null
-            }
+            val active = notificationManager.activeNotifications
+            alarms.retainActive { id -> active.any { it.id == id && it.tag == null } }
         } catch (exception: Exception) {
             Log.w(LOG_TAG, "Unable to check Xiaomi alarm notification state", exception)
             true
@@ -128,4 +139,32 @@ object XiaomiAlarmSoundFallback {
     internal const val NOTIFICATION_MONITOR_INITIAL_DELAY_MS = 1_000L
     internal const val NOTIFICATION_MONITOR_INTERVAL_MS = 250L
     private const val LOG_TAG = "XiaomiAlarmSound"
+}
+
+/** Accessed only on the main looper. Joining a burst never extends its two-minute timer. */
+internal class RingingAlarms {
+    private val members = mutableSetOf<Int>()
+    val ids: Set<Int> get() = members
+    private var startedAt = 0L
+
+    fun start(id: Int, now: Long) {
+        members.clear()
+        members.add(id)
+        startedAt = now
+    }
+
+    fun join(id: Int, now: Long): Boolean {
+        if (members.isEmpty() || now - startedAt > Consts.MIN_INTERVAL_BETWEEN_SOUNDS) return false
+        members.add(id)
+        return true
+    }
+
+    fun removeLast(id: Int): Boolean = members.remove(id) && members.isEmpty()
+
+    fun retainActive(isActive: (Int) -> Boolean): Boolean {
+        members.retainAll(isActive)
+        return members.isNotEmpty()
+    }
+
+    fun clear() = members.clear()
 }

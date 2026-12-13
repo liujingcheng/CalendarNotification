@@ -32,9 +32,6 @@ class NotificationActionDismissService : IntentService("NotificationActionDismis
 
     override fun onHandleIntent(intent: Intent?) {
         DevLog.debug(LOG_TAG, "onHandleIntent")
-        // Stop the Xiaomi alarm fallback immediately instead of waiting for the
-        // event database update and notification refresh to complete.
-        XiaomiAlarmSoundFallback.stop()
 
         if (intent != null) {
 
@@ -46,6 +43,7 @@ class NotificationActionDismissService : IntentService("NotificationActionDismis
                 val instanceStartTime = intent.getLongExtra(Consts.INTENT_INSTANCE_START_TIME_KEY, -1)
 
                 if (notificationId != -1 && eventId != -1L && instanceStartTime != -1L) {
+                    XiaomiAlarmSoundFallback.remove(notificationId)
                     ApplicationController.dismissEvent(
                             this,
                             EventDismissType.ManuallyDismissedFromNotification,
@@ -62,6 +60,7 @@ class NotificationActionDismissService : IntentService("NotificationActionDismis
             }
             else {
                 DevLog.info(LOG_TAG, "ServiceNotificationActionDismiss: dismiss all")
+                XiaomiAlarmSoundFallback.stop()
 
                 ApplicationController.dismissAllButRecentAndSnoozed(
                         this,
